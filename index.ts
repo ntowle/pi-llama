@@ -228,6 +228,10 @@ function notify(
 export default async function (pi: ExtensionAPI) {
 	let currentModels: LlamaModel[] = [];
 
+	const baseUrl = (process.env.LLAMA_BASE_URL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+	const apiKey = process.env.LLAMA_API_KEY ?? "no-key";
+	const authHeaders = { Authorization: `Bearer ${apiKey}` };
+
 	pi.registerCommand("llama-version", {
 		description: "Get build info of llama.cpp server",
 		handler: async (_args, ctx) => {
@@ -255,10 +259,6 @@ export default async function (pi: ExtensionAPI) {
 			}
 		},
 	});
-
-	const baseUrl = (process.env.LLAMA_BASE_URL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
-	const apiKey = process.env.LLAMA_API_KEY ?? "no-key";
-	const authHeaders = { Authorization: `Bearer ${apiKey}` };
 
 	async function refreshProvider(): Promise<void> {
 		try {
