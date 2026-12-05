@@ -16,10 +16,6 @@ const PROVIDER_ID = "llama-cpp";
 const DEFAULT_BASE_URL = "http://localhost:9931/v1";
 // Fallback for /v1/models entries missing meta.n_ctx.
 const DEFAULT_CONTEXT_WINDOW = 8192;
-// llama.cpp has no output-token cap (no endpoint reports one; generation is only
-// bounded by the context window), so use Pi's own default for models that omit
-// maxTokens (see model-registry.ts parseModels).
-const DEFAULT_MAX_TOKENS = 65536;
 const PROPS_TIMEOUT_MS = 120_000;
 
 const ModelsResponseSchema = Type.Object({
@@ -322,7 +318,7 @@ export default async function (pi: ExtensionAPI) {
 					input,
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 					contextWindow,
-					maxTokens: Math.min(DEFAULT_MAX_TOKENS, contextWindow),
+					maxTokens: contextWindow,
 					compat: previous?.compat,
 					status: model.status,
 				} as LlamaModel;
@@ -596,7 +592,7 @@ export default async function (pi: ExtensionAPI) {
 			let loadedFooterStatus = shouldAutoload ? `[llama.cpp] ${displayName} loaded` : undefined;
 			if (typeof nCtx === "number" && nCtx > 0) {
 				model.contextWindow = nCtx;
-				model.maxTokens = Math.min(DEFAULT_MAX_TOKENS, nCtx);
+				model.maxTokens = nCtx;
 				loadedFooterStatus = `[llama.cpp] ${displayName} loaded with ctx ${nCtx} tokens`;
 				updated = true;
 			}
