@@ -46,15 +46,19 @@ This extension supports the following environment variables:
 ## Thinking Levels
 
 When a model's chat template supports `enable_thinking`, the extension enables
-reasoning for it. If the template also reads a `reasoning_effort` kwarg (e.g.
-Qwen3.8 "froggeric" templates), Pi's thinking levels (`low`/`medium`/`high`/`xhigh`)
-are forwarded to the template via `chat_template_kwargs.reasoning_effort`, with
-`enable_thinking` as the off switch. Otherwise only the boolean off/on toggle is
-exposed.
+reasoning for it. If the template implements graded thinking, Pi offers only
+the effort levels the template actually supports and sends the selected level
+as the top-level OpenAI `reasoning_effort` field. llama-server validates it
+(unsupported levels get a clean 400) and forwards it to the template; `off`
+is turned into `enable_thinking=false`. Templates without graded thinking only
+get the boolean off/on toggle.
 
-Template capabilities are discovered from the server's `/props` endpoint when a
-session starts (for the active model) and whenever a model is selected, so
-thinking levels are available before the first prompt.
+The supported levels come from the server's `chat_template_caps` report in
+`/props`, which llama-server computes by executing the compiled template.
+Servers without caps fall back to offering all levels for templates that read
+`reasoning_effort`. Discovery runs when a session starts (for the active
+model) and whenever a model is selected, so thinking levels are available
+before the first prompt.
 
 Per-model narrowing (hiding levels, custom values) is still possible with Pi's
 `modelOverrides` for the `llama-cpp` provider.

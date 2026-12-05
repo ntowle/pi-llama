@@ -76,6 +76,14 @@ const PropsResponseSchema = Type.Object({
 	),
 	chat_template: Type.Optional(Type.String()),
 	build_info: Type.Optional(Type.String()),
+	// Effort levels the template renders distinctly, computed by the server by
+	// executing the compiled template (lowest to highest).
+	chat_template_caps: Type.Optional(
+		Type.Object({
+			supports_reasoning_effort: Type.Optional(Type.Boolean()),
+			reasoning_effort_levels: Type.Optional(Type.Array(Type.String())),
+		}),
+	),
 });
 
 const validatePropsResponse = Compile(PropsResponseSchema);
@@ -118,17 +126,36 @@ const TEMPLATE_THINKING_LEVEL_MAP = {
 	xhigh: null,
 } satisfies NonNullable<LlamaModel["thinkingLevelMap"]>;
 
-// Templates that read a `reasoning_effort` kwarg (e.g. Qwen3.8 "froggeric"
-// templates) implement graded thinking. Map Pi's levels onto the kwarg's
-// string values verbatim; templates that don't recognize a value choose their
-// own fallback.
+// Templates that read a `reasoning_effort` kwarg implement graded thinking.
+// llama-server forwards the value as the template kwarg and turns "off" into
+// enable_thinking=false.
 const EFFORT_THINKING_LEVEL_MAP = {
+	off: "off",
 	minimal: null,
 	low: "low",
 	medium: "medium",
 	high: "high",
 	xhigh: "xhigh",
 } satisfies NonNullable<LlamaModel["thinkingLevelMap"]>;
+
+// Pi thinking levels mapped onto a template's allowlist; "off" is always kept
+// (llama-server intercepts it before the template sees it).
+const EFFORT_LEVEL_KEYS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+// Restrict the level map to an allowlist; levels outside it are hidden by Pi.
+function restrictedEffortThinkingLevelMap(allowed: ReadonlySet<string>) {
+	const pick = (level: (typeof EFFORT_LEVEL_KEYS)[number]): string | null =>
+		[...allowed].find((value) => value.toLowerCase() === level) ?? null;
+	return {
+		off: "off",
+		minimal: pick("minimal"),
+		low: pick("low"),
+		medium: pick("medium"),
+		high: pick("high"),
+		xhigh: pick("xhigh"),
+		max: pick("max"),
+	} satisfies Record<(typeof EFFORT_LEVEL_KEYS)[number] | "off", string | null>;
+}
 
 // Minimal shape needed to update both registered models and Pi's active model snapshot.
 type MutableModelMetadata = {
@@ -151,20 +178,25 @@ function applyTemplateThinkingSupport(model: MutableModelMetadata): void {
 	};
 }
 
-// Mark a model as using its chat template's reasoning_effort kwarg for graded
-// thinking, with enable_thinking as the off switch.
-function applyEffortThinkingSupport(model: MutableModelMetadata): void {
+// Mark a model as using graded thinking via the top-level OpenAI
+// reasoning_effort field, which llama-server validates and forwards to the
+// template. allowedEfforts hides Pi levels outside the template's allowlist.
+function applyEffortThinkingSupport(
+	model: MutableModelMetadata,
+	allowedEfforts?: ReadonlySet<string> | null,
+): void {
 	model.reasoning = true;
-	model.thinkingLevelMap = EFFORT_THINKING_LEVEL_MAP;
+	model.thinkingLevelMap = allowedEfforts
+		? restrictedEffortThinkingLevelMap(allowedEfforts)
+		: EFFORT_THINKING_LEVEL_MAP;
 	// This provider is always openai-completions, but the model compat type is a
-	// union over all APIs, so cast the built object.
+	// union over all APIs, so cast the built object. Clear kwargs-based thinking
+	// config from a previous discovery so only the top-level field is sent.
 	model.compat = {
 		...model.compat,
-		thinkingFormat: "chat-template",
-		chatTemplateKwargs: {
-			enable_thinking: { $var: "thinking.enabled" },
-			reasoning_effort: { $var: "thinking.effort" },
-		},
+		thinkingFormat: undefined,
+		chatTemplateKwargs: undefined,
+		supportsReasoningEffort: true,
 	} as LlamaModel["compat"];
 }
 
@@ -573,12 +605,21 @@ export default async function (pi: ExtensionAPI) {
 				selectedModel.maxTokens = model.maxTokens;
 			}
 			const template = data.chat_template ?? "";
-			if (template.includes("enable_thinking")) {
+			const caps = data.chat_template_caps;
+			const allowedEfforts =
+				caps?.supports_reasoning_effort && caps.reasoning_effort_levels?.length
+					? new Set(caps.reasoning_effort_levels)
+					: null;
+			if (template.includes("enable_thinking") || allowedEfforts) {
 				// Templates that also read reasoning_effort get graded thinking;
 				// everything else falls back to the boolean enable_thinking toggle.
-				const applyThinkingSupport = template.includes("reasoning_effort")
-					? applyEffortThinkingSupport
-					: applyTemplateThinkingSupport;
+				const applyThinkingSupport = (target: MutableModelMetadata): void => {
+					if (template.includes("reasoning_effort") || allowedEfforts) {
+						applyEffortThinkingSupport(target, allowedEfforts);
+					} else {
+						applyTemplateThinkingSupport(target);
+					}
+				};
 				applyThinkingSupport(model);
 				// Only sync into the active model snapshot when it has no thinking
 				// config yet (e.g. selected before discovery finished). A snapshot
