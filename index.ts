@@ -105,6 +105,102 @@ type ApiModelsSseEvent = {
 	data: ApiModelsSseData;
 };
 
+type SseMessage = { event: string | null; data: string };
+
+/**
+ * Server-sent events decoder: lines end with LF, CRLF or CR and a blank line
+ * ends an event. Only new text is scanned and an incomplete line is read once
+ * when it ends, so parsing stays linear in event size. Mirrors
+ * @earendil-works/pi-ai/utils/sse, which extension imports cannot reach.
+ */
+class SseDecoder {
+	private readonly decoder = new TextDecoder();
+	/** The incomplete last line. */
+	private pendingLine = "";
+	/** The last text ended with CR, so a leading LF of the next text completes that CRLF. */
+	private skipLeadingLf = false;
+	private event: string | null = null;
+	private data: string[] = [];
+
+	/** Returns the events completed by the next bytes. */
+	push(bytes: Uint8Array): SseMessage[] {
+		return this.decodeText(this.decoder.decode(bytes, { stream: true }));
+	}
+
+	/** Ends the stream and returns remaining events, including one that ended without a blank line. */
+	end(): SseMessage[] {
+		const events = this.decodeText(this.decoder.decode());
+		if (this.pendingLine) {
+			this.decodeLine(this.pendingLine);
+		}
+		this.pendingLine = "";
+		this.skipLeadingLf = false;
+		const last = this.flush();
+		if (last) {
+			events.push(last);
+		}
+		return events;
+	}
+
+	private decodeText(text: string): SseMessage[] {
+		const events: SseMessage[] = [];
+		let start = this.skipLeadingLf && text.startsWith("\n") ? 1 : 0;
+		if (text.length > 0) {
+			this.skipLeadingLf = false;
+		}
+		for (let i = start; i < text.length; i++) {
+			const char = text[i];
+			if (char !== "\r" && char !== "\n") {
+				continue;
+			}
+			const event = this.decodeLine(this.pendingLine + text.slice(start, i));
+			if (event) {
+				events.push(event);
+			}
+			this.pendingLine = "";
+			if (char === "\r") {
+				if (i + 1 === text.length) {
+					this.skipLeadingLf = true;
+				} else if (text[i + 1] === "\n") {
+					i++;
+				}
+			}
+			start = i + 1;
+		}
+		this.pendingLine += text.slice(start);
+		return events;
+	}
+
+	private decodeLine(line: string): SseMessage | undefined {
+		if (line === "") {
+			return this.flush();
+		}
+		const colon = line.indexOf(":");
+		const field = colon === -1 ? line : line.slice(0, colon);
+		let value = colon === -1 ? "" : line.slice(colon + 1);
+		if (value.startsWith(" ")) {
+			value = value.slice(1);
+		}
+		if (field === "event") {
+			this.event = value;
+		} else if (field === "data") {
+			this.data.push(value);
+		}
+		return undefined;
+	}
+
+	private flush(): SseMessage | undefined {
+		if (!this.event && this.data.length === 0) {
+			this.event = null;
+			return undefined;
+		}
+		const message: SseMessage = { event: this.event, data: this.data.join("\n") };
+		this.event = null;
+		this.data = [];
+		return message;
+	}
+}
+
 const MODEL_LOAD_STAGE_LABELS: Record<ApiModelLoadStage, string> = {
 	text_model: "Loading weights",
 	spec_model: "Loading draft",
@@ -389,86 +485,83 @@ export default async function (pi: ExtensionAPI) {
 				return;
 			}
 
-			const decoder = new TextDecoder();
-			let buffer = "";
+			// Returns false when the load failed and the stream should stop.
+			const processEvent = (data: string): boolean => {
+				if (!data) {
+					return true;
+				}
 
+				let stop = false;
+				try {
+					const sseEvent: ApiModelsSseEvent = JSON.parse(data);
+
+					// Process status events for all models to keep discoveredMetadata and
+					// currentlyLoadedModel in sync.
+					if (
+						sseEvent.event === "model_status" ||
+						sseEvent.event === "status_change" ||
+						sseEvent.event === "status_update"
+					) {
+						const status = sseEvent.data.status;
+
+						if (status === "unloaded") {
+							discoveredMetadata.delete(sseEvent.model);
+							if (currentlyLoadedModel === sseEvent.model) {
+								currentlyLoadedModel = null;
+							}
+						}
+						if (status === "loaded") {
+							currentlyLoadedModel = sseEvent.model;
+						}
+					}
+
+					// Progress UI is only for the model we're actively loading
+					if (sseEvent.model === modelId) {
+						const currentModel = currentModels.find((m) => m.id === sseEvent.model);
+						const displayName = currentModel?.name.split(" ")[0] || sseEvent.model;
+						const progress = sseEvent.data.progress;
+
+						if (sseEvent.data.exit_code && sseEvent.data.exit_code !== 0) {
+							ctx?.ui.setWidget(PROVIDER_ID, [
+								ctx?.ui.theme.fg("error", "[llama.cpp] ") +
+									ctx?.ui.theme.fg(
+										"text",
+										`${displayName}:  failed (exit ${sseEvent.data.exit_code})`,
+									),
+							]);
+							sseAbortController?.abort();
+							stop = true;
+						}
+
+						if (sseEvent.data.status === "loading" && progress) {
+							const stageLabel = progress.current
+								? MODEL_LOAD_STAGE_LABELS[progress.current] || progress.current
+								: "Loading";
+							const progressPercent = Math.round(progress.value * 100);
+							loader?.setMessage(`${displayName}: ${stageLabel} (${progressPercent}%)`);
+						}
+					}
+				} catch {
+					// Ignore malformed events; a catalog refresh stays authoritative.
+				}
+				return !stop;
+			};
+
+			const sse = new SseDecoder();
 			while (!signal.aborted) {
 				const { done, value } = await reader.read();
 				if (done) {
+					for (const message of sse.end()) {
+						if (!processEvent(message.data)) {
+							break;
+						}
+					}
 					break;
 				}
 
-				buffer += decoder.decode(value, { stream: true });
-				const events = buffer.split("\n\n");
-				buffer = events.pop() || "";
-
-				for (const event of events) {
-					if (!event) {
-						continue;
-					}
-
-					// Parse SSE record: extract data lines
-					const dataLines = event
-						.split("\n")
-						.filter((line) => line.startsWith("data:"))
-						.map((line) => line.slice(5).trim())
-						.join("\n");
-
-					if (!dataLines) {
-						continue;
-					}
-
-					try {
-						const sseEvent: ApiModelsSseEvent = JSON.parse(dataLines);
-
-						// Process status events for all models to keep discoveredMetadata and
-						// currentlyLoadedModel in sync.
-						if (
-							sseEvent.event === "model_status" ||
-							sseEvent.event === "status_change" ||
-							sseEvent.event === "status_update"
-						) {
-							const status = sseEvent.data.status;
-
-							if (status === "unloaded") {
-								discoveredMetadata.delete(sseEvent.model);
-								if (currentlyLoadedModel === sseEvent.model) {
-									currentlyLoadedModel = null;
-								}
-							}
-							if (status === "loaded") {
-								currentlyLoadedModel = sseEvent.model;
-							}
-						}
-
-						// Progress UI is only for the model we're actively loading
-						if (sseEvent.model === modelId) {
-							const currentModel = currentModels.find((m) => m.id === sseEvent.model);
-							const displayName = currentModel?.name.split(" ")[0] || sseEvent.model;
-							const progress = sseEvent.data.progress;
-
-							if (sseEvent.data.exit_code && sseEvent.data.exit_code !== 0) {
-								ctx?.ui.setWidget(PROVIDER_ID, [
-									ctx?.ui.theme.fg("error", "[llama.cpp] ") +
-										ctx?.ui.theme.fg(
-											"text",
-											`${displayName}:  failed (exit ${sseEvent.data.exit_code})`,
-										),
-								]);
-								sseAbortController?.abort();
-								return;
-							}
-
-							if (sseEvent.data.status === "loading" && progress) {
-								const stageLabel = progress.current
-									? MODEL_LOAD_STAGE_LABELS[progress.current] || progress.current
-									: "Loading";
-								const progressPercent = Math.round(progress.value * 100);
-								loader?.setMessage(`${displayName}: ${stageLabel} (${progressPercent}%)`);
-							}
-						}
-					} catch {
-						// Ignore parse errors
+				for (const message of sse.push(value)) {
+					if (!processEvent(message.data)) {
+						break;
 					}
 				}
 			}
