@@ -14,7 +14,7 @@ import { Loader, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 const PROVIDER_ID = "llama-cpp";
 const DEFAULT_BASE_URL = "http://localhost:9931/v1";
-// Fallback for /v1/models entries missing meta.n_ctx.
+// Last-resort fallback when the router reports no context size at all.
 const DEFAULT_CONTEXT_WINDOW = 8192;
 const PROPS_TIMEOUT_MS = 120_000;
 
@@ -44,6 +44,9 @@ const ModelsResponseSchema = Type.Object({
 								Type.Literal("unknown"),
 							]),
 						),
+						// Launch arguments of the model's server process; preset entries
+						// carry their flags (e.g. --ctx-size) here.
+						args: Type.Optional(Type.Array(Type.String())),
 					}),
 				),
 				architecture: Type.Optional(
@@ -54,9 +57,13 @@ const ModelsResponseSchema = Type.Object({
 				meta: Type.Optional(
 					Type.Object({
 						n_ctx: Type.Optional(Type.Number()),
+						n_ctx_train: Type.Optional(Type.Number()),
 						n_params: Type.Optional(Type.Number()),
 					}),
 				),
+				// Trained context length; the router reports it for models that are not
+				// loaded (loaded models report the runtime size in meta.n_ctx).
+				context_length: Type.Optional(Type.Number()),
 			}),
 		),
 	),
@@ -317,6 +324,25 @@ function notify(
 	}
 }
 
+// The context size the router launched a model with, taken from its server
+// args (preset entries carry their flags here).
+function configuredContextWindow(args: readonly string[] | undefined): number | undefined {
+	if (!args) {
+		return undefined;
+	}
+	for (let index = 0; index < args.length - 1; index++) {
+		const flag = args[index];
+		if (flag !== "--ctx-size" && flag !== "-c" && flag !== "-ctx") {
+			continue;
+		}
+		const contextWindow = Number(args[index + 1]);
+		if (Number.isSafeInteger(contextWindow) && contextWindow > 0) {
+			return contextWindow;
+		}
+	}
+	return undefined;
+}
+
 export default async function (pi: ExtensionAPI) {
 	let currentModels: LlamaModel[] = [];
 
@@ -401,8 +427,17 @@ export default async function (pi: ExtensionAPI) {
 				if (isLoaded) {
 					suffixes.push("(loaded)");
 				}
+				// Runtime context (loaded models report it), then the size the router
+				// launched the model with, then what a previous refresh saw, then the
+				// trained context the router reports for unloaded models.
+				const runtimeContext = model.meta?.n_ctx;
+				const trainedContext = model.meta?.n_ctx_train ?? model.context_length;
 				const contextWindow =
-					model.meta?.n_ctx ?? previous?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+					(runtimeContext !== undefined && runtimeContext > 0 ? runtimeContext : undefined) ??
+					configuredContextWindow(model.status?.args) ??
+					previous?.contextWindow ??
+					(trainedContext !== undefined && trainedContext > 0 ? trainedContext : undefined) ??
+					DEFAULT_CONTEXT_WINDOW;
 				const displayName = model.aliases?.[0] || model.id;
 				return {
 					id: model.id,
