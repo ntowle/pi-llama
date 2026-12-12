@@ -343,19 +343,82 @@ function configuredContextWindow(args: readonly string[] | undefined): number | 
 	return undefined;
 }
 
+// llama.cpp answers errors as JSON with an "error" object (or string); surface
+// its message instead of a bare HTTP status.
+async function responseError(response: Response, fallback: string): Promise<string> {
+	try {
+		const payload: unknown = await response.json();
+		if (typeof payload === "object" && payload !== null) {
+			const error = (payload as { error?: unknown }).error;
+			if (typeof error === "string" && error) {
+				return error;
+			}
+			if (typeof error === "object" && error !== null) {
+				const message = (error as { message?: unknown }).message;
+				if (typeof message === "string" && message) {
+					return message;
+				}
+			}
+		}
+	} catch {
+		// Body is not JSON; fall back to the status.
+	}
+	return fallback;
+}
+
+// The network-level cause of a failed fetch, which fetch's generic "fetch
+// failed" message hides (e.g. connect ECONNREFUSED 127.0.0.1:9931).
+function connectionErrorDetail(error: unknown): string {
+	const cause = error instanceof Error ? (error as Error & { cause?: unknown }).cause : undefined;
+	if (cause instanceof Error && cause.message) {
+		return cause.message;
+	}
+	if (
+		cause &&
+		typeof cause === "object" &&
+		"code" in cause &&
+		typeof (cause as { code?: unknown }).code === "string"
+	) {
+		return (cause as { code: string }).code;
+	}
+	return error instanceof Error ? error.message : String(error);
+}
+
 export default async function (pi: ExtensionAPI) {
 	let currentModels: LlamaModel[] = [];
 
 	const baseUrl = (process.env.LLAMA_BASE_URL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+	// Router endpoints (/models, /props, /models/sse) live outside /v1.
+	const serverRoot = baseUrl.replace(/\/v1$/, "");
 	const apiKey = process.env.LLAMA_API_KEY ?? "no-key";
 	const authHeaders = { Authorization: `Bearer ${apiKey}` };
+
+	// Fetch from the router with auth headers, naming the server and the
+	// network-level cause when the connection fails instead of a bare
+	// "fetch failed".
+	async function fetchServer(path: string, init?: RequestInit): Promise<Response> {
+		try {
+			return await fetch(`${serverRoot}${path}`, { ...init, headers: authHeaders });
+		} catch (error) {
+			// Aborted requests are intentional; only connection failures get the wrapped message.
+			if (init?.signal?.aborted) {
+				throw error;
+			}
+			throw new Error(`Could not reach llama.cpp server at ${serverRoot}: ${connectionErrorDetail(error)}`, {
+				cause: error,
+			});
+		}
+	}
 
 	pi.registerCommand("llama-version", {
 		description: "Get build info of llama.cpp server",
 		handler: async (_args, ctx) => {
-			const response = await fetch(`${baseUrl.replace(/\/v1$/, "")}/props`, { headers: authHeaders });
+			const response = await fetchServer("/props");
 			if (!response.ok) {
-				ctx.ui.notify(`[llama-cpp] /props returned ${response.status}`, "error");
+				ctx.ui.notify(
+					`[llama-cpp] /props: ${await responseError(response, `HTTP ${response.status}`)}`,
+					"error",
+				);
 				return;
 			}
 
@@ -380,9 +443,11 @@ export default async function (pi: ExtensionAPI) {
 
 	async function refreshProvider(): Promise<void> {
 		try {
-			const response = await fetch(`${baseUrl}/models`, { headers: authHeaders });
+			const response = await fetchServer("/models");
 			if (!response.ok) {
-				console.warn(`[llama-cpp] ${baseUrl}/models returned ${response.status}`);
+				console.warn(
+					`[llama-cpp] ${baseUrl}/models: ${await responseError(response, `HTTP ${response.status}`)}`,
+				);
 				return;
 			}
 
@@ -506,11 +571,14 @@ export default async function (pi: ExtensionAPI) {
 		const signal = sseAbortController.signal;
 
 		try {
-			const response = await fetch(`${baseUrl.replace(/\/v1$/, "")}/models/sse`, { headers: authHeaders, signal });
+			const response = await fetchServer("/models/sse", { signal });
 
 			if (!response.ok) {
 				if (response.status !== 404) {
-					ctx?.ui.notify(`[llama-cpp] loading progress ${response.status})`, "warning");
+					ctx?.ui.notify(
+						`[llama-cpp] loading progress: ${await responseError(response, `HTTP ${response.status}`)}`,
+						"warning",
+					);
 				}
 				return;
 			}
@@ -665,7 +733,7 @@ export default async function (pi: ExtensionAPI) {
 		propsAbortController = new AbortController();
 		const timer = setTimeout(() => propsAbortController.abort(), timeoutMs);
 		const shouldAutoload = autoload && !isLoaded;
-		const propsUrl = `${baseUrl.replace(/\/v1$/, "")}/props?model=${encodeURIComponent(modelId)}&autoload=${shouldAutoload}`;
+		const propsPath = `/props?model=${encodeURIComponent(modelId)}&autoload=${shouldAutoload}`;
 		const clearFooterStatusLater = () => {
 			clearFooterStatusTimeout();
 			statusTimeout = setTimeout(() => {
@@ -698,12 +766,15 @@ export default async function (pi: ExtensionAPI) {
 				void connectToLoadingProgress(modelId, ctx, loader);
 			}
 
-			const response = await fetch(propsUrl, { headers: authHeaders, signal: propsAbortController.signal });
+			const response = await fetchServer(propsPath, { signal: propsAbortController.signal });
 			if (!response.ok) {
 				// 500 during autoload is expected when the server cancels a load to start
 				// another model. Suppress the notification for that case.
 				if (!(shouldAutoload && response.status === 500)) {
-					ctx?.ui.notify(`[llama-cpp] /props for ${modelId} returned ${response.status}`, "error");
+					ctx?.ui.notify(
+						`[llama-cpp] /props for ${modelId}: ${await responseError(response, `HTTP ${response.status}`)}`,
+						"error",
+					);
 				}
 				return;
 			}
